@@ -21,7 +21,7 @@ button,input,select,textarea{font:inherit;color:inherit}
 .btn:hover{border-color:var(--soft)} .btn:disabled{opacity:.5;cursor:default}
 .btn.main{background:var(--blue);border-color:var(--blue);color:var(--blue-ink)}
 .btn.quiet{background:none;border-color:transparent} .btn.quiet:hover{background:var(--lift)}
-.btn.bad{color:var(--red)}
+.btn.wide{width:100%} .btn.bad{color:var(--red)}
 .btn svg,.ico svg{width:20px;height:20px;flex:none}
 .ico{border:0;background:none;padding:8px;border-radius:8px;cursor:pointer;display:inline-grid;place-items:center;min-width:40px;min-height:40px} .ico:hover{background:var(--lift)}
 label{font-weight:560;display:grid;gap:5px}

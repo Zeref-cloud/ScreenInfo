@@ -123,7 +123,7 @@ iframe{background:#fff}
 
   function poll() {
     var x = new XMLHttpRequest(), sent = doneKey;
-    x.open('GET', location.pathname.replace(/\/$/, '') + '/state?i=' + encodeURIComponent(cur || '') + '&done=' + encodeURIComponent(sent) + '&t=' + new Date().getTime());
+    x.open('GET', location.pathname.replace(/\/$/, '') + '/state?i=' + encodeURIComponent(cur || '') + '&done=' + encodeURIComponent(sent) + (document.hidden ? '&hidden=1' : '') + '&t=' + new Date().getTime());
     x.timeout = 8000;
     x.onload = function () {
       if (x.status !== 200) { $('msg').innerHTML = 'This screen was removed from ScreenInfo.'; return; }

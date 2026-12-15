@@ -20,7 +20,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-IPS = {"samsung": "127.0.1.1", "lg": "127.0.1.2", "roku": "127.0.1.3", "cast": "127.0.1.4", "dlna": "127.0.1.5", "android": "127.0.1.6"}
+IPS = {"samsung": "127.0.1.1", "lg": "127.0.1.2", "roku": "127.0.1.3", "cast": "127.0.1.4", "dlna": "127.0.1.5", "android": "127.0.1.6", "qmc": "127.0.1.7"}
 
 
 class Tls(ssl.SSLContext):
@@ -57,23 +57,43 @@ async def fetch(url: str) -> tuple[int, str, int]:
 
 
 class Fake:
+    has_browser = True
+
     def __init__(self):
         self.log: list = []
         self.fetched: list = []
+        self.page: asyncio.Task | None = None
+
+    def browse(self, url: str) -> None:
+        """Open the ScreenInfo page the way a TV browser would, and keep it running."""
+        if self.page:
+            self.page.cancel()
+        self.page = None
+        if self.has_browser and "/s/" in url:
+            self.page = asyncio.ensure_future(self._page(url))
+
+    @staticmethod
+    async def _page(url: str) -> None:
+        async with aiohttp.ClientSession() as s:
+            while True:
+                async with s.get(url + "/state") as r:
+                    await r.read()
+                await asyncio.sleep(1)
 
 
 class FakeSamsung(Fake):
     allow, power, visible, lists_apps = True, "on", None, True
+    ip, model = IPS["samsung"], "QE55Q60D"
 
     async def start(self, tls):
         app = web.Application()
         app.router.add_get("/api/v2/", self.info)
         app.router.add_route("*", "/api/v2/applications/{id}", self.app)
         app.router.add_get("/api/v2/channels/samsung.remote.control", self.ws)
-        return await serve(app, IPS["samsung"], 8001, 8002, tls=tls)
+        return await serve(app, self.ip, 8001, 8002, tls=tls)
 
     async def info(self, req):
-        return web.json_response({"device": {"name": "[TV] Lobby Samsung", "modelName": "QE55Q60D", "wifiMac": "a0:b1:c2:d3:e4:f5", "PowerState": self.power, "type": "Samsung SmartTV"}, "type": "Samsung SmartTV"})
+        return web.json_response({"device": {"name": "[TV] Lobby Samsung", "modelName": self.model, "wifiMac": "a0:b1:c2:d3:e4:f5", "PowerState": self.power, "type": "Samsung SmartTV"}, "type": "Samsung SmartTV"})
 
     async def app(self, req):
         i = req.match_info["id"]
@@ -97,11 +117,67 @@ class FakeSamsung(Fake):
             d = json.loads(m.data)
             p = d["params"]
             self.log.append((p.get("TypeOfRemote") or p.get("event"), p.get("DataOfCmd") or p.get("data")))
+            if p.get("event") == "ed.apps.launch":
+                self.browse(p["data"]["metaTag"])
             if p.get("DataOfCmd") == "KEY_POWER":
                 self.power = "standby" if self.power == "on" else "on"
             if p.get("event") == "ed.installedApp.get" and self.lists_apps:
                 await ws.send_json({"event": "ed.installedApp.get", "data": {"data": [{"appId": "111299001912", "name": "YouTube", "app_type": 2}]}})
         return ws
+
+
+class FakeQmc(FakeSamsung):
+    """Commercial display: takes remote keys, ignores "open the browser", obeys MDC on port 1515."""
+    ip, model, has_browser = IPS["qmc"], "QM55C", False
+    on, volume, muted, source, home, pin, device_id, tries = 1, 15, 0, 0x21, None, None, 1, 0
+
+    async def start(self, tls):
+        self.tls = tls
+        self.mdc_server = await asyncio.start_server(self.mdc, self.ip, 1515)
+        return await super().start(tls)
+
+    async def mdc(self, r, w):
+        try:
+            if self.pin:
+                w.write(b"MDCSTART<<TLS>>")
+                await w.drain()
+                await w.start_tls(self.tls)
+                if await r.read(16) != self.pin.encode():
+                    self.tries += 1
+                    w.write(b"MDCAUTH<<FAIL:0x01>>")
+                    await w.drain()
+                    return
+                w.write(b"MDCAUTH<<PASS>>")
+            while True:
+                head = await r.readexactly(4)
+                rest = await r.readexactly(head[3] + 1)
+                assert head[0] == 0xAA and (sum(head[1:]) + sum(rest[:-1])) % 256 == rest[-1]
+                cmd, data = head[1], rest[:-1]
+                if head[2] != self.device_id:
+                    continue  # stays silent, like the real thing
+                self.log.append((cmd, data))
+                if cmd == 0x11 and data:
+                    self.on = data[0]
+                elif cmd == 0x12 and data:
+                    self.volume = data[0]
+                elif cmd == 0x13 and data:
+                    self.muted = data[0]
+                elif cmd == 0x14 and data:
+                    self.source = data[0]
+                    if self.page:
+                        self.page.cancel()
+                        self.page = None
+                    if self.source == 0x65 and self.home:
+                        self.page = asyncio.ensure_future(self._page(self.home))
+                out = {0x00: bytes([self.on, self.volume, self.muted, self.source, 0x10, 0, 0]), 0x11: bytes([self.on]),
+                       0x12: bytes([self.volume]), 0x13: bytes([self.muted]), 0x14: bytes([self.source])}[cmd]
+                body = bytes([0xFF, self.device_id, len(out) + 2, 0x41, cmd]) + out
+                w.write(b"\xaa" + body + bytes([sum(body) % 256]))
+                await w.drain()
+        except (asyncio.IncompleteReadError, ConnectionError, ssl.SSLError):
+            pass
+        finally:
+            w.close()
 
 
 class FakeLg(Fake):
@@ -171,6 +247,8 @@ class FakeLg(Fake):
         }.get(uri):
             return d
         self.log.append((uri, p))
+        if uri == "system.launcher/open":
+            self.browse(p["target"])
         if uri == "audio/setVolume":
             self.volume = p["volume"]
         return {}
@@ -494,7 +572,7 @@ class FakeAndroid(Fake):
 
 async def start_all() -> dict[str, Fake]:
     tls = self_signed()
-    tvs = {"samsung": FakeSamsung(), "lg": FakeLg(), "roku": FakeRoku(), "cast": FakeCast(), "dlna": FakeDlna(), "android": FakeAndroid()}
+    tvs = {"samsung": FakeSamsung(), "lg": FakeLg(), "roku": FakeRoku(), "cast": FakeCast(), "dlna": FakeDlna(), "android": FakeAndroid(), "qmc": FakeQmc()}
     tvs["android"].cert_dir = tls.cert_dir
     for f in tvs.values():
         f.runner = await f.start(tls)

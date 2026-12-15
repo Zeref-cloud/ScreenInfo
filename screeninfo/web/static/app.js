@@ -126,6 +126,7 @@ function drawNav() {
 
 /* ---------- the wall ---------- */
 const mainPair = t => t.connections.find(c => c.pairing && !c.paired && c.kind !== "adb");
+const hasDisplay = t => t.connections.some(c => c.kind === "mdc");
 function screenFace(t, live) {
   const v = t.view;
   if (live) return [live];
@@ -161,7 +162,7 @@ function drawTvs() {
       h("button", {class: "set", type: "button", "data-k": "tv" + t.id, "aria-label": `Open ${t.name}`, onclick: () => { open = t.id; tab = "remote"; last.panel = null; render(); }}, h("div", {class: "glass"}, screenFace(t))),
       h("div", {class: "under"}, h("label", {class: "pick"}, h("input", {type: "checkbox", "data-k": "c" + t.id, checked: sel.has(t.id), "aria-label": `Select ${t.name}`, onchange: e => { e.target.checked ? sel.add(t.id) : sel.delete(t.id); render(); }})),
         h("div", {class: "grow"}, h("b", {class: "cut"}, t.name), statusLine(t),
-          mainPair(t) && h("button", {class: "flag", type: "button", style: "margin-top:6px", onclick: () => pair(t.id, mainPair(t))}, "Connect remote")))))));
+          mainPair(t) && h("button", {class: "flag", type: "button", style: "margin-top:6px", onclick: () => pair(t.id, mainPair(t))}, mainPair(t).kind === "mdc" ? "Connect display control" : "Connect remote")))))));
   })];
 }
 function drawBulk() {
@@ -169,7 +170,7 @@ function drawBulk() {
   b.hidden = !sel.size || view !== "tvs";
   if (b.hidden) return;
   const ids = [...sel];
-  region(b, "bulk", ids, () => [h("b", {}, plural(ids.length, "TV")), btn("Cast", () => castDialog(ids), "", "cast"), btn("Signage", () => signageDialog(ids), "", "list"),
+  region(b, "bulk", ids, () => [h("b", {}, plural(ids.length, "TV")), btn("Cast", () => castDialog(ids), "", "cast"), btn("Signage", () => signageDialog(ids), "", "list"), btn("Take over", () => { toast("Taking over, up to a minute"); act(ids, "takeover", {}, "Took over"); }, "", "tv"),
     btn("Stop", () => act(ids, "media", {cmd: "stop"}, "Stopped"), "", "stop"), btn("Turn on", () => act(ids, "power_on", {}, "Wake signal sent"), ""), btn("Turn off", () => act(ids, "power_off", {}, "Turned off"), ""),
     btn("Mute", () => act(ids, "mute", {muted: true}, "Muted"), ""), btn("Set location", () => setGroup(ids), ""), ico("x", "Clear selection", () => { sel.clear(); render(); })]);
 }
@@ -218,20 +219,22 @@ const PAIR_TEXT = {
   samsung: "The TV will ask whether to allow ScreenInfo. Choose Allow with the TV's own remote.",
   lg: "The TV will ask whether to accept ScreenInfo. Choose Yes or Accept with the TV's own remote.",
   androidtv: "The TV will show a six-character code.",
+  mdc: "This is a Samsung commercial display. Connecting its control port lets ScreenInfo take over the screen, switch sources and set the volume. If the display has Secured Protocol turned on, you will need its PIN.",
   adb: "First turn on USB debugging on the TV: Settings, System, About, press OK on the build number seven times, then open Developer options. After you press Start, tick Always allow on the TV and choose Allow. Debugging gives this PC full control of the TV, so only use it on a network you trust.",
 };
 function pair(id, c) {
   const t = tvOf(id), msg = h("p", {class: "err", role: "alert"}), body = h("div", {class: "stack"}, h("p", {}, PAIR_TEXT[c.kind]), msg);
-  const done = () => { d.close(); toast(`Connected to ${t.name}`); };
+  const done = () => { d.close(); toast(`Connected to ${t.name}`); setTimeout(() => { const n = tvOf(id), more = n && mainPair(n); if (more && more.kind !== c.kind) pair(id, more); }, 900); };
   const start = h("button", {class: "btn main", type: "button", onclick: async () => {
     start.disabled = true; msg.textContent = ""; start.textContent = c.pairing === "code" ? "Starting" : "Waiting for the TV";
     try {
       const r = await api("POST", `/api/tvs/${id}/pair`, {kind: c.kind});
       if (r.done) return done();
-      const code = h("input", {autocomplete: "off", maxlength: 8, style: "font-size:24px;letter-spacing:.2em;max-width:210px;text-transform:uppercase"});
-      const send = btn("Connect", async () => { send.disabled = true; try { await api("POST", `/api/tvs/${id}/pair`, {kind: c.kind, code: code.value}); done(); } catch (e) { msg.textContent = e.message; send.disabled = false; start.hidden = false; start.disabled = false; start.textContent = "Get a new code"; } }, "main");
+      const pin = r.ask === "pin";
+      const code = h("input", {autocomplete: "off", maxlength: 8, inputmode: pin ? "numeric" : null, style: "font-size:24px;letter-spacing:.2em;max-width:210px;text-transform:uppercase"});
+      const send = btn("Connect", async () => { send.disabled = true; try { await api("POST", `/api/tvs/${id}/pair`, {kind: c.kind, code: code.value}); done(); } catch (e) { msg.textContent = e.message; send.disabled = false; start.hidden = false; start.disabled = false; start.textContent = "Get a new code"; start.hidden = pin; } }, "main");
       code.onkeydown = e => e.key === "Enter" && send.click();
-      body.replaceChildren(h("label", {}, "Code on the TV", code), h("div", {}, send), msg); start.hidden = true; code.focus();
+      body.replaceChildren(h("label", {}, pin ? "Display PIN" : "Code on the TV", code), pin ? h("p", {class: "small soft"}, "The PIN that opens the display's settings. New displays use 0000 or 000000. Several wrong tries block sign-in for a while.") : "", h("div", {}, send), msg); start.hidden = true; code.focus();
     } catch (e) { msg.textContent = e.message; start.disabled = false; start.textContent = "Try again"; }
   }}, "Start");
   const d = dialog(`Connect to ${t.name}`, body, {buttons: [start]});
@@ -268,6 +271,11 @@ function drawPanel() {
     return [h("div", {class: "row", style: "flex-wrap:nowrap"}, h("h2", {class: "grow cut"}, t.name), ico("x", "Close", () => { open = null; render(); })),
       h("div", {id: "face"}), h("div", {class: "quick"}, btn("Cast", () => castDialog([t.id]), "main", "cast"), btn("Stop", () => act([t.id], "media", {cmd: "stop"}, "Stopped"), "", "stop"),
         btn("Turn on", () => act([t.id], "power_on", {}, "Wake signal sent"), "", "power"), btn("Turn off", () => act([t.id], "power_off", {}, "Turned off"), "", "power")),
+      caps.has("takeover") ? h("div", {style: "margin:-6px 0 14px"}, t.page_alive ? btn("Give the screen back", () => act([t.id], "release", {}, "Screen handed back"), "wide") : btn("Take over screen", async e => {
+        const b = e.currentTarget; b.disabled = true; b.textContent = "Taking over, up to a minute";
+        if (!await act([t.id], "takeover", {}, "ScreenInfo has the screen") && hasDisplay(t)) displayHelp(t);
+        if (b.isConnected) { b.disabled = false; b.textContent = "Take over screen"; }
+      }, "wide")) : null,
       h("div", {id: "vol"}), h("div", {class: "tabs", role: "tablist"}, tabs.map(([k, l]) => h("button", {type: "button", role: "tab", "data-k": "tab" + k, "aria-selected": String(tab === k), onclick: () => { tab = k; render(); }}, l))),
       h("div", {}, {remote: tabRemote, apps: tabApps, signage: tabSignage, details: tabDetails}[tab](t, caps))];
   });
@@ -330,8 +338,8 @@ function tabSignage(t) {
       : [h("p", {}, "Make a playlist first. It can mix pictures, videos, messages and web pages."), h("div", {}, btn("New playlist", () => { go("playlists"); newPlaylist(); }, "main"))],
     s && h("label", {class: "check"}, h("input", {type: "checkbox", checked: s.keep, onchange: attempt(e => api("PATCH", `/api/tvs/${t.id}`, {keep: e.target.checked}))}), "Reopen it if the TV restarts or someone closes it"),
     s && t.signage.note ? h("p", {class: "err"}, t.signage.note) : null,
-    h("div", {class: "stack", style: "border-top:1px solid var(--line);padding-top:14px"}, h("h3", {}, "This TV's page"), h("p", {class: "small"}, t.page_alive ? "Open on the TV now." : "If the page does not open by itself, type this address into the TV's web browser:"),
-      h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.page_url.replace("http://", "")), h("div", {}, btn("Open it on the TV", () => act([t.id], "open_page", {}, "Opening")))));
+    h("div", {class: "stack", style: "border-top:1px solid var(--line);padding-top:14px"}, h("h3", {}, "This TV's page"), hasDisplay(t) && !t.page_alive ? displaySteps(t) : h("p", {class: "small"}, t.page_alive ? "Open on the TV now." : "If the page does not open by itself, type this address into the TV's web browser:"),
+      hasDisplay(t) && !t.page_alive ? null : h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.page_url.replace("http://", ""))));
 }
 function tabDetails(t) {
   const name = h("input", {value: t.name, maxlength: 80}), group = h("input", {value: t.group, list: "groups", maxlength: 60, placeholder: "Head office lobby"}), mac = h("input", {value: t.mac || "", placeholder: "a1:b2:c3:d4:e5:f6"});
@@ -342,6 +350,15 @@ function tabDetails(t) {
       c.kind === "adb" && !c.paired ? h("p", {class: "small soft"}, "Optional. Adds live view, the full app list and web pages.") : null))) : null,
     h("div", {}, btn("Remove this TV", async () => { if (await confirmBox(`Remove ${t.name}?`, "Its name, connections and signage settings are deleted from ScreenInfo. The TV itself is not changed.", "Remove")) { await attempt(() => api("DELETE", `/api/tvs/${t.id}`))(); } }, "bad")));
 }
+
+/* ---------- Samsung commercial displays ---------- */
+const displaySteps = t => h("ol", {style: "margin:0;padding-left:20px;display:grid;gap:7px"},
+  h("li", {}, "On the display's remote, open Menu, Features, Web Browser. On older models it is under Source."),
+  h("li", {}, "Move down to Settings and set Home Page to Custom."),
+  h("li", {}, "Enter this address: ", h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.page_url)),
+  h("li", {}, "Come back here and press Take over screen."));
+const displayHelp = t => dialog("Set up this display once", h("div", {class: "stack"}, h("p", {}, "ScreenInfo can switch the display to its web browser, but only the display can store which page opens there."), displaySteps(t),
+  h("p", {class: "small soft"}, "The address contains this PC's IP, so give the PC a fixed address. If the page still does not load, run allow-firewall.bat and allow TCP 8770 in your antivirus firewall.")));
 
 /* ---------- casting ---------- */
 function mediaTile(m, onclick, foot, picked) {

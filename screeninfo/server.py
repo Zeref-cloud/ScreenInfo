@@ -478,7 +478,7 @@ async def player_state(req):
     if not tv.rec["ip"]:  # added by hand: now we know where it is
         tv.rec["ip"] = req.remote or ""
         req.app["store"].save()
-    return web.json_response(req.app["mgr"].page_state(tv, req.query.get("i"), req.query.get("done")),
+    return web.json_response(req.app["mgr"].page_state(tv, req.query.get("i"), req.query.get("done"), req.query.get("hidden") == "1"),
                              headers={"Cache-Control": "no-store"})
 
 

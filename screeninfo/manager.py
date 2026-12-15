@@ -15,6 +15,7 @@ import aiohttp
 from . import discovery
 from .drivers import DRIVERS, Driver, DriverError
 from .drivers.base import Context, MediaRef
+from .drivers.mdc import WEB_BROWSER
 from .media import Library
 from .netutil import normalise_mac, port_open, source_ip_for, wake
 from .store import Store, new_code, new_id
@@ -22,13 +23,14 @@ from .store import Store, new_code, new_id
 log = logging.getLogger("screeninfo.manager")
 
 PAGE_ALIVE = 14  # seconds since the on-TV page last checked in
-PAGE_OPENERS = ("lg", "samsung", "adb")  # drivers that can reliably open a web page
-PORTS = {"lg": 3001, "samsung": 8002, "cast": 8009, "roku": 8060, "androidtv": 6466, "adb": 5555}
+URL_OPENERS = ("lg", "samsung", "adb")  # can open any web address
+PAGE_OPENERS = (*URL_OPENERS, "mdc")  # can bring up the ScreenInfo page
+PORTS = {"mdc": 1515, "lg": 3001, "samsung": 8002, "cast": 8009, "roku": 8060, "androidtv": 6466, "adb": 5555}
 # Who to believe first, per fact.
 TRUST = {
-    "power": ("lg", "samsung", "roku", "adb", "androidtv", "cast", "dlna"),
-    "app": ("lg", "roku", "adb", "samsung", "androidtv", "cast"),
-    "volume": ("lg", "androidtv", "dlna", "cast"),
+    "power": ("mdc", "lg", "samsung", "roku", "adb", "androidtv", "cast", "dlna"),
+    "app": ("lg", "roku", "adb", "samsung", "mdc", "androidtv", "cast"),
+    "volume": ("mdc", "lg", "androidtv", "dlna", "cast"),
     "play": ("cast", "roku", "dlna", "lg"),
     "mac": ("lg", "samsung", "roku"),
 }
@@ -44,8 +46,12 @@ class TV:
         self.now: dict | None = None  # last thing sent: {media, name, via, at}
         self.override: dict | None = None  # shown on the page instead of the playlist
         self.page_seen = 0.0
+        self.page_covered = False  # still running, but the display is on another source
         self.page_item: str | None = None
         self.page_opened = 0.0
+        self.page_lock = asyncio.Lock()  # one attempt to open the page at a time
+        self.old_source: int | None = None  # what a commercial display showed before the takeover
+        self.looked_for_mdc = False
         self.task: asyncio.Task | None = None  # direct-mode signage loop
         self.hold = 0.0  # direct signage waits until this time
         self.direct_item: str | None = None
@@ -64,7 +70,7 @@ class TV:
 
     @property
     def page_alive(self) -> bool:
-        return time.time() - self.page_seen < PAGE_ALIVE
+        return time.time() - self.page_seen < PAGE_ALIVE and not self.page_covered
 
     def caps(self) -> set[str]:
         return set().union(*(d.caps for d in self.drivers.values())) if self.drivers else set()
@@ -242,9 +248,18 @@ class Manager:
             if model and not tv.rec.get("model"):
                 tv.rec["model"] = str(model)[:60]
                 self.store.save()
+            if tv.rec.get("page_way") == "mdc" and not tv.page_lock.locked():
+                tv.page_covered = got.get("mdc", {}).get("app_id", WEB_BROWSER) != WEB_BROWSER
+            if "samsung" in tv.rec["protocols"] and "mdc" not in tv.rec["protocols"] and st["online"] and not tv.looked_for_mdc:
+                tv.looked_for_mdc = True
+                if await port_open(tv.rec["ip"], 1515):  # a commercial display added before ScreenInfo knew about them
+                    tv.rec["protocols"]["mdc"] = cfg = {"port": 1515}
+                    tv.drivers["mdc"] = DRIVERS["mdc"](tv.rec["ip"], cfg, self.ctx)
+                    self.store.save()
             changed = {**st, "position": 0} != {**tv.status, "position": 0}
             tv.status, tv.checked = st, time.time()
-        await self._watch_page(tv)
+        if self._page_missing(tv):
+            self.spawn(self._reopen_page(tv))
         if changed or st.get("state") == "playing":
             self.on_change()
 
@@ -280,6 +295,8 @@ class Manager:
             caps.add("power_on")
         if tv.page_alive or caps & {"play_image", "play_video"} or self._openers(tv):
             caps.add("cast")
+        if self._openers(tv):
+            caps.add("takeover")
         s = r.get("signage")
         return {
             "id": r["id"], "name": r["name"], "brand": r["brand"], "model": r["model"], "ip": r["ip"], "mac": r.get("mac"),
@@ -405,7 +422,7 @@ class Manager:
         await self._try(tv.having("launch", TRUST["app"]), lambda d: d.launch(str(p["id"])), "This TV cannot open apps remotely.")
 
     async def do_input(self, tv: TV, p: dict) -> None:
-        await self._try(tv.having("inputs", TRUST["app"]), lambda d: d.set_input(str(p["id"])), "This TV cannot switch input remotely.")
+        await self._try(tv.having("inputs", ("mdc", "lg", "samsung", "roku", "adb", "androidtv")), lambda d: d.set_input(str(p["id"])), "This TV cannot switch input remotely.")
 
     async def do_text(self, tv: TV, p: dict) -> None:
         await self._try(tv.having("send_text", ("lg", "samsung", "roku", "androidtv", "adb")),
@@ -416,7 +433,7 @@ class Manager:
 
     async def do_open_url(self, tv: TV, p: dict) -> None:
         url = self._clean_url(p.get("url"))
-        ds = [tv.drivers[k] for k in self._openers(tv)] + tv.having("open_link")
+        ds = [tv.drivers[k] for k in self._openers(tv) if k in URL_OPENERS] + tv.having("open_link")
         if ds:
             tv.page_seen = 0
             return await self._try(ds, lambda d: d.open_url(url), "")
@@ -434,7 +451,7 @@ class Manager:
 
     async def lists(self, tv: TV, what: str) -> list[dict]:
         cap = {"apps": "apps", "inputs": "inputs"}[what]
-        res = await self._try(tv.having(cap, ("lg", "samsung", "roku", "adb", "androidtv")),
+        res = await self._try(tv.having(cap, ("mdc", "lg", "samsung", "roku", "adb", "androidtv")),
                               lambda d: getattr(d, what)(), "Not available on this TV.")
         return sorted(res, key=lambda a: a["name"].lower()) if what == "apps" else res
 
@@ -494,8 +511,12 @@ class Manager:
                 tv.hold = 0.0
                 raise
         tv.hold, tv.override = 0.0, {"media": mid, "at": time.time()}
-        await self.open_page(tv)
-        return "Opened on the TV's browser"
+        try:
+            await self.open_page(tv)
+        except DriverError:
+            tv.override = None
+            raise
+        return "Showing on the TV"
 
     async def do_cast_url(self, tv: TV, p: dict) -> str:
         url = self._clean_url(p.get("url"))
@@ -525,23 +546,101 @@ class Manager:
         return ks
 
     async def open_page(self, tv: TV) -> None:
+        """Bring up the ScreenInfo page and wait until it checks in, trying each way this TV allows."""
+        async with tv.page_lock:
+            if tv.page_alive:
+                return
+            tv.page_covered = False
+            ks = sorted(self._openers(tv), key=lambda k: k != "mdc")
+            if not ks:
+                raise DriverError(self._unpaired_hint(
+                    tv, f"ScreenInfo cannot open this TV's browser by itself. Open {self.page_url(tv)} on the TV."))
+            if tv.rec.get("page_way") in ks:  # start with what worked last time
+                ks.sort(key=lambda k: k != tv.rec["page_way"])
+            refused = []
+            for k in ks:
+                tv.page_opened = time.time()
+                try:
+                    if k == "mdc":
+                        await self._open_by_source(tv)
+                    else:
+                        await asyncio.wait_for(tv.drivers[k].open_url(self.page_url(tv)), 20)
+                except (DriverError, asyncio.TimeoutError) as e:
+                    refused.append(str(e))
+                    continue
+                if await self._page_arrives(tv, 25 if k == "mdc" else 15):
+                    if tv.rec.get("page_way") != k:
+                        tv.rec["page_way"] = k
+                        self.store.save()
+                    tv.note = ""
+                    return
+            if "mdc" in ks and tv.old_source is not None:
+                await self._restore_source(tv)
+            if len(refused) == len(ks) and refused[0]:
+                raise DriverError(refused[0])
+            if "mdc" in tv.drivers:
+                raise DriverError(
+                    "The display did not open the ScreenInfo page. " +
+                    ("Set it as the display's web browser home page once: the steps are in the Signage tab."
+                     if tv.drivers["mdc"].paired else "Connect Samsung display control in the Details tab, then try again."))
+            raise DriverError("The TV was told to open the ScreenInfo page, but the page never loaded. Either its browser did "
+                              f"not start, or the TV cannot reach this PC (run allow-firewall.bat). To test, open {self.page_url(tv)} "
+                              "in the TV's browser.")
+
+    async def _page_arrives(self, tv: TV, seconds: float) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            if tv.page_seen > tv.page_opened:
+                return True
+            await asyncio.sleep(0.3)
+        return False
+
+    async def _open_by_source(self, tv: TV) -> None:
+        d = tv.drivers["mdc"]
+        if not (await d.status()).get("power"):
+            await d.power_on()
+            await asyncio.sleep(8)
+        now = await d.source()
+        if now != WEB_BROWSER:
+            tv.old_source = now
+        await d.show_browser()
         tv.page_opened = time.time()
-        ks = self._openers(tv)
-        await self._try([tv.drivers[k] for k in ks], lambda d: d.open_url(self.page_url(tv)), self._unpaired_hint(
-            tv, f"ScreenInfo cannot open this TV's browser by itself. Open {self.page_url(tv)} on the TV."))
+
+    async def _restore_source(self, tv: TV) -> None:
+        src, tv.old_source = tv.old_source, None
+        try:
+            await tv.drivers["mdc"].set_input(f"mdc{src}")
+        except DriverError as e:
+            log.info("could not restore the source on %s: %s", tv.rec["name"], e)
+
+    async def do_takeover(self, tv: TV, p: dict) -> str:
+        if tv.page_alive:
+            return "ScreenInfo already has this screen"
+        await self.open_page(tv)
+        return "ScreenInfo has the screen"
+
+    async def do_release(self, tv: TV, p: dict) -> str:
+        """Hand the screen back: end signage and return to what was showing before."""
+        await self.do_signage_stop(tv, p)
+        if tv.old_source is not None:
+            await self._restore_source(tv)
+        else:
+            await self.do_key(tv, {"key": "home"})
+        tv.page_seen = 0.0
+        return "Screen handed back"
 
     async def do_open_page(self, tv: TV, p: dict) -> str:
-        await self.open_page(tv)
-        return "Opening the ScreenInfo page on the TV"
+        return await self.do_takeover(tv, p)
 
     def by_code(self, code: str) -> TV | None:
         return next((t for t in self.tvs.values() if t.rec["code"] == code), None)
 
-    def page_state(self, tv: TV, item: str | None, done: str | None) -> dict:
+    def page_state(self, tv: TV, item: str | None, done: str | None, hidden: bool = False) -> dict:
         was = (tv.page_alive, tv.page_item)
-        tv.page_seen = time.time()
+        if not hidden:  # a page in the background is not on screen
+            tv.page_seen = time.time()
         tv.page_item = (item or "")[:120] or None
-        if not was[0]:
+        if not was[0] and tv.page_alive:
             tv.status.update(online=True, power=True)
         if done and tv.override and done == f"{tv.override['media']}-{int(tv.override['at'])}":
             tv.override = None
@@ -556,7 +655,7 @@ class Manager:
             if o:
                 out["override"] = {**o, "key": f"{o['id']}-{int(tv.override['at'])}"}
         out["rev"] = hashlib.sha1(json.dumps(out, sort_keys=True).encode()).hexdigest()[:12]
-        if was != (True, tv.page_item):
+        if was != (tv.page_alive, tv.page_item):
             self.on_change()
         return out
 
@@ -569,18 +668,20 @@ class Manager:
         return {"id": m["id"], "type": m["kind"], "duration": it["duration"],
                 "url": f"/m/{m['id']}/file{'.jpg' if m['kind'] == 'image' else '.mp4'}"}
 
-    async def _watch_page(self, tv: TV) -> None:
-        """Bring the signage page back if the TV restarted or someone closed it."""
+    def _page_missing(self, tv: TV) -> bool:
+        """Has the signage page gone, because the TV restarted or someone closed it?"""
         s = tv.rec.get("signage")
         if (not s or not s.get("keep", True) or tv.page_alive or not tv.status.get("power") or not self._openers(tv)
-                or self.resolve_mode(tv) != "page" or tv.hold > time.time()):
-            return
-        if time.time() - max(tv.page_seen, 0) > 40 and time.time() - tv.page_opened > 90:
-            try:
-                await self.open_page(tv)
-                tv.note = ""
-            except DriverError as e:
-                tv.note = str(e)
+                or self.resolve_mode(tv) != "page" or tv.hold > time.time() or tv.page_lock.locked()):
+            return False
+        return time.time() - tv.page_seen > 40 and time.time() - tv.page_opened > 90
+
+    async def _reopen_page(self, tv: TV) -> None:
+        try:
+            await self.open_page(tv)
+        except DriverError as e:
+            tv.note = str(e)
+        self.on_change()
 
     # ---------- signage ----------
     def resolve_mode(self, tv: TV) -> str:
@@ -592,7 +693,7 @@ class Manager:
             return "page"
         ks = self._openers(tv)
         can_send = tv.caps() & {"play_image", "play_video"}
-        if "lg" in ks or "samsung" in ks or (ks and not (can_send and set(tv.drivers) & {"cast", "dlna"})):
+        if set(ks) & {"lg", "samsung", "mdc"} or (ks and not (can_send and set(tv.drivers) & {"cast", "dlna"})):
             return "page"
         return "direct" if can_send else "page"
 
@@ -609,7 +710,11 @@ class Manager:
         self.store.save()
         self._start_signage(tv)
         if self.resolve_mode(tv) == "page" and not tv.page_alive:
-            await self.open_page(tv)
+            try:
+                await self.open_page(tv)
+            except DriverError as e:
+                tv.note = str(e)
+                raise
         return "Signage started"
 
     async def do_signage_stop(self, tv: TV, p: dict) -> str:

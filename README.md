@@ -14,7 +14,7 @@ To start it with Windows, press Win+R, enter `shell:startup`, and put a shortcut
 
 ## What works on which TV
 
-| | Samsung (2016+) | LG webOS | Android / Google TV | Fire TV | Roku | Chromecast | Other DLNA TV |
+| | Samsung TV (2016+) | LG webOS | Android / Google TV | Fire TV | Roku | Chromecast | Other DLNA TV |
 |---|---|---|---|---|---|---|---|
 | Pictures and video | Yes | Yes | Yes | With VLC | With Media Assistant | Yes | Yes |
 | Remote buttons | Yes | Yes | Yes | With debugging | Yes | No | No |
@@ -28,6 +28,17 @@ Any screen with a web browser can show signage: choose **Add a screen by hand** 
 
 **Live picture.** LG shares a small still about once a second. Android needs debugging turned on. Samsung and Roku do not
 offer it, so ScreenInfo shows the app in use and whatever it sent. Protected video (Netflix and similar) usually shows black.
+
+## Samsung commercial displays (QMC, QBC, QHC, QMR and similar)
+
+These are not home TVs: they ignore the usual "open the browser" command and have their own control port, TCP 1515.
+
+1. Open the display in ScreenInfo, go to **Details**, and connect **Samsung display control**. If Secured Protocol is on, enter the display's PIN.
+2. On the display's remote: Menu > Features > Web Browser > Settings > Home Page: *Custom*, and enter the address from the **Signage** tab. This is needed once.
+3. Press **Take over screen**. From then on, casting and signage take over by themselves.
+
+**Give the screen back** returns to the source that was showing before. ScreenInfo does not touch URL Launcher, Custom App or MagicInfo,
+so a signage player already set up there stays as it is. Keep the PC on a fixed IP address, because the display stores it.
 
 ## Settings to change on the TV
 
@@ -48,7 +59,7 @@ Each TV can have a location, and whole locations can be selected or scheduled. T
 subnet. For others enter a range such as `192.168.20.0/24`. The PC must be able to route to the TVs, and the TVs must be able
 to route back to the PC on TCP 8770, because they fetch the files from it.
 
-Ports the PC uses to reach TVs: 8001, 8002 (Samsung), 3000, 3001 (LG), 8008, 8009 (Cast), 8060 (Roku), 6466, 6467 (Android
+Ports the PC uses to reach TVs: 8001, 8002 (Samsung), 1515 (Samsung commercial displays), 3000, 3001 (LG), 8008, 8009 (Cast), 8060 (Roku), 6466, 6467 (Android
 remote), 5555 (debugging), UDP 1900 and 5353 (search), UDP 9 (wake). DLNA ports differ by brand.
 
 ## Security

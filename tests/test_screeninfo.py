@@ -79,7 +79,7 @@ def run(test):
             e.mgr = e.app["mgr"]
             try:
                 await e.call("POST", "/api/setup", {"password": "correct horse"})
-                await e.call("POST", "/api/scan", {"range": "127.0.1.1-6"})
+                await e.call("POST", "/api/scan", {"range": "127.0.1.1-7"})
 
                 async def scanned():
                     s = (await e.call("GET", "/api/state"))["scan"]
@@ -94,7 +94,10 @@ def run(test):
                 await e.http.close()
                 await r.cleanup()
                 for f in e.fake.values():
+                    if f.page:
+                        f.page.cancel()
                     await f.runner.cleanup()
+                e.fake["qmc"].mdc_server.close()
                 e.fake["dlna"].udp.close()
                 e.fake["cast"].server.close()
                 for s in e.fake["android"].servers:
@@ -121,7 +124,7 @@ def movie(tmp, codec="mpeg4", ext="avi", sec=2):
 async def test_discovery(e):
     f = e.found
     assert f[IPS["samsung"]]["brand"] == "Samsung" and f[IPS["samsung"]]["name"] == "Lobby Samsung"
-    assert "lg" in f[IPS["lg"]]["protocols"]
+    assert "lg" in f[IPS["lg"]]["protocols"] and "mdc" not in f[IPS["samsung"]]["protocols"]
     assert f[IPS["roku"]]["brand"] == "TCL Roku TV"
     assert f[IPS["cast"]]["protocols"]["cast"]["uuid"].startswith("1111")
     assert f[IPS["dlna"]]["brand"] == "Sony" and f[IPS["dlna"]]["protocols"]["dlna"]["avt"].endswith("/avt")
@@ -158,6 +161,44 @@ async def test_samsung(e):
     await e.mgr.tvs[e.ids["samsung"]].drivers["samsung"].close()
     assert (await e.do("samsung", "key", key="home"))["ok"]
     assert ("connect", "12345678") in s.log  # saved token reused
+
+
+@run
+async def test_commercial_display(e):
+    s, i = e.fake["qmc"], e.ids["qmc"]
+    assert e.found[IPS["qmc"]]["model"] == "QM55C" and "mdc" in e.found[IPS["qmc"]]["protocols"]
+    mid = await e.upload("a.png", picture())
+    await e.ready(mid)
+    await e.call("POST", f"/api/tvs/{i}/pair", {"kind": "samsung"})
+    # what used to be reported as a success
+    r = await e.do("qmc", "cast", media=mid)
+    assert not r["ok"] and "Connect Samsung display control" in r["message"], r
+    # PIN: asked for, wrong one tried once only, right one accepted
+    s.pin = "123456"
+    assert (await e.call("POST", f"/api/tvs/{i}/pair", {"kind": "mdc"}))["ask"] == "pin"
+    assert "not right" in (await e.call("POST", f"/api/tvs/{i}/pair", {"kind": "mdc", "code": "0000"}, 409))["error"]
+    assert s.tries == 1
+    assert (await e.call("POST", f"/api/tvs/{i}/pair", {"kind": "mdc", "code": "123456"}))["done"]
+    # home page not set yet: explains, and puts the old source back
+    r = await e.do("qmc", "takeover")
+    assert not r["ok"] and "home page" in r["message"], r
+    assert s.source == 0x21
+    s.home = (await e.tv("qmc"))["page_url"]
+    r = await e.do("qmc", "cast", media=mid)
+    assert r["ok"] and s.source == 0x65, r
+    t = await e.tv("qmc")
+    assert t["page_alive"] and "takeover" in t["caps"]
+    assert e.mgr.tvs[i].override["media"] == mid
+    assert (await e.do("qmc", "volume", level=22))["ok"] and s.volume == 22
+    # somebody picks HDMI by hand: the page no longer counts as on screen
+    s.source = 0x21
+    await e.mgr.refresh(e.mgr.tvs[i])
+    assert not (await e.tv("qmc"))["page_alive"]
+    assert (await e.do("qmc", "cast", media=mid))["ok"] and s.source == 0x65
+    assert (await e.do("qmc", "release"))["ok"] and s.source == 0x21
+    # off: taking over turns it on first
+    s.on = 0
+    assert (await e.do("qmc", "takeover"))["ok"] and s.on == 1
 
 
 async def lg_checks(e):

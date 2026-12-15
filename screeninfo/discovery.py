@@ -147,7 +147,7 @@ async def identify(session: aiohttp.ClientSession, ip: str, ssdp_hit: dict | Non
                    mdns_hit: dict | None = None) -> dict | None:
     """Work out what is at an address and which protocols it speaks."""
     ssdp_hit, mdns_hit = ssdp_hit or {}, mdns_hit or {}
-    ports = [8009, 8001, 8002, 3000, 3001, 8060, 6466, 5555]
+    ports = [8009, 8001, 8002, 3000, 3001, 8060, 6466, 5555, 1515]
     is_open = dict(zip(ports, await asyncio.gather(*(port_open(ip, p) for p in ports))))
     sts = " ".join(ssdp_hit.get("st", ()))
     proto: dict[str, dict] = {}
@@ -172,6 +172,10 @@ async def identify(session: aiohttp.ClientSession, ip: str, ssdp_hit: dict | Non
             proto["samsung"] = {}
             brand, model = "Samsung", dev.get("modelName", "")
             name, mac = dev.get("name") or d.get("name") or name, dev.get("wifiMac")
+
+    if is_open[1515]:  # commercial displays only
+        proto["mdc"] = {"port": 1515}
+        brand = brand or "Samsung"
 
     if is_open[3000] or is_open[3001]:
         lg = "lge-com" in sts
@@ -238,7 +242,7 @@ async def scan_ips(session: aiohttp.ClientSession, ips: list[str], progress=None
     async def check(ip: str) -> None:
         nonlocal done
         async with sem:
-            hits = await asyncio.gather(*(port_open(ip, p, 1.0) for p in (8009, 8001, 8002, 3000, 3001, 8060, 6466, 5555)))
+            hits = await asyncio.gather(*(port_open(ip, p, 1.0) for p in (8009, 8001, 8002, 3000, 3001, 8060, 6466, 5555, 1515)))
         done += 1
         if progress:
             progress(done, len(ips))
