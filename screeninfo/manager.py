@@ -22,6 +22,8 @@ from .store import Store, new_code, new_id
 
 log = logging.getLogger("screeninfo.manager")
 
+STEP_SETTLE = 6.0  # seconds for a display to open its browser before repeated steps begin
+STEP_PACE = 1.15  # repeat a little slower than recorded
 PAGE_ALIVE = 14  # seconds since the on-TV page last checked in
 URL_OPENERS = ("lg", "samsung", "adb")  # can open any web address
 PAGE_OPENERS = (*URL_OPENERS, "mdc")  # can bring up the ScreenInfo page
@@ -86,6 +88,7 @@ class Manager:
         self.ctx = Context(session, store.dir, store.save)
         self.tvs = {tid: TV(rec, self.ctx) for tid, rec in store["tvs"].items()}
         self.scan = {"running": False, "found": [], "progress": "", "error": ""}
+        self.job = {"running": False, "title": "", "rows": {}}  # setting up several displays at once
         self.listeners = 0
         self.on_change = lambda: None
         self._bg: set[asyncio.Task] = set()
@@ -300,7 +303,8 @@ class Manager:
         s = r.get("signage")
         return {
             "id": r["id"], "name": r["name"], "brand": r["brand"], "model": r["model"], "ip": r["ip"], "mac": r.get("mac"),
-            "group": r.get("group", ""), "caps": sorted(caps), "page_url": self.page_url(tv), "page_alive": tv.page_alive,
+            "group": r.get("group", ""), "caps": sorted(caps), "page_url": self.page_url(tv),
+            "home_url": self.home_url(tv), "page_alive": tv.page_alive,
             "status": {k: tv.status.get(k) for k in ("online", "power", "app", "title", "state", "position", "duration",
                                                      "volume", "muted")},
             "checked": tv.checked, "view": self.view(tv), "holding": bool(tv.override) or tv.hold > time.time(),
@@ -541,6 +545,18 @@ class Manager:
     def page_url(self, tv: TV) -> str:
         return f"{self.base(tv)}/s/{tv.rec['code']}"
 
+    def home_url(self, tv: TV) -> str:
+        """What to store as a display's browser home page. /tv is the same for every display:
+        the server tells them apart by IP address, which only works if no two share one."""
+        ip = tv.rec["ip"]
+        if ip and sum(t.rec["ip"] == ip for t in self.tvs.values()) == 1:
+            return f"{self.base(tv)}/tv"
+        return self.page_url(tv)
+
+    def by_ip(self, ip: str) -> TV | None:
+        hits = [t for t in self.tvs.values() if t.rec["ip"] == ip]
+        return hits[0] if len(hits) == 1 else None
+
     def _openers(self, tv: TV) -> list[str]:
         ks = [k for k in PAGE_OPENERS if k in tv.drivers and tv.drivers[k].paired]
         return ks
@@ -682,6 +698,133 @@ class Manager:
         except DriverError as e:
             tv.note = str(e)
         self.on_change()
+
+    # ---------- setting up many Samsung commercial displays ----------
+    def _display(self, tv: TV) -> None:
+        for k, name in (("mdc", "Samsung display control"), ("samsung", "Samsung remote")):
+            if k not in tv.drivers:
+                raise DriverError("This is not a Samsung commercial display.")
+            if not tv.drivers[k].paired:
+                raise DriverError(f"Connect {name} first.")
+
+    async def do_browser_start(self, tv: TV, p: dict) -> str:
+        """Put the display at the same starting point every time: its web browser, freshly opened."""
+        self._display(tv)
+        tv.hold = time.time() + 300  # keeps signage from reopening its page during the steps
+        async with tv.page_lock:
+            await self._open_by_source(tv)
+        return "The display's web browser is opening"
+
+    async def do_type_home(self, tv: TV, p: dict) -> str:
+        self._display(tv)
+        await tv.drivers["samsung"].send_text(self.home_url(tv))
+        return "Address typed"
+
+    async def do_check_home(self, tv: TV, p: dict) -> str:
+        self._display(tv)
+        if not await self._home_works(tv):
+            raise DriverError("The display's browser did not open the ScreenInfo page. Check the home page address on the display, "
+                              "and that it can reach this PC on TCP 8770.")
+        return "The home page works"
+
+    async def _home_works(self, tv: TV) -> bool:
+        async with tv.page_lock:
+            tv.page_seen, tv.page_covered, tv.hold = 0.0, False, 0.0
+            await self._open_by_source(tv)
+            if not await self._page_arrives(tv, 25):
+                return False
+        tv.rec["page_way"], tv.note = "mdc", ""
+        self.store.save()
+        return True
+
+    @staticmethod
+    def clean_steps(steps) -> list[dict]:
+        keys = {"up", "down", "left", "right", "ok", "back", "home", "menu", *"0123456789"}
+        out = []
+        for s in steps if isinstance(steps, list) else []:
+            gap = max(0.6, min(8.0, float(s.get("gap", 1))))
+            if s.get("address"):
+                out.append({"address": True, "gap": gap})
+            elif s.get("key") in keys:
+                out.append({"key": s["key"], "gap": gap})
+            else:
+                raise DriverError("Those steps could not be read. Record them again.")
+        if not 1 <= len(out) <= 150 or not any("address" in s for s in out):
+            raise DriverError("The steps must include typing the address. Record them again.")
+        return out
+
+    def run_job(self, title: str, tvs: list[TV], work) -> None:
+        if self.job["running"]:
+            raise DriverError("Another setup is still running.")
+        self.job = job = {"running": True, "title": title, "rows": {t.id: {"state": "waiting", "text": "Waiting"} for t in tvs}}
+        few = asyncio.Semaphore(6)
+
+        async def one(tv: TV) -> None:
+            def say(text: str, state: str = "working") -> None:
+                job["rows"][tv.id] = {"state": state, "text": text}
+                self.on_change()
+
+            async with few:
+                try:
+                    say("Starting")
+                    say(await work(tv, say), "done")
+                except DriverError as e:
+                    say(str(e), "failed")
+                except Exception as e:
+                    log.exception("setup of %s failed", tv.rec["name"])
+                    say(f"Stopped by an unexpected error: {type(e).__name__}", "failed")
+            self.spawn(self.refresh(tv))
+
+        async def go() -> None:
+            try:
+                await asyncio.gather(*(one(t) for t in tvs))
+            finally:
+                job["running"] = False
+                self.on_change()
+
+        self.spawn(go())
+        self.on_change()
+
+    def connect_displays(self, tvs: list[TV], pin: str) -> None:
+        async def work(tv: TV, say) -> str:
+            if "mdc" not in tv.drivers:
+                raise DriverError("Not a Samsung commercial display.")
+            mdc, remote = tv.drivers["mdc"], tv.drivers.get("samsung")
+            if not mdc.paired:
+                say("Connecting display control")
+                if (await mdc.pair_start()).get("ask") == "pin":
+                    if not pin:
+                        raise DriverError("This display needs its PIN. Enter it and connect again.")
+                    await mdc.pair_finish(pin)  # one try only: wrong PINs lock the display
+            if remote and not remote.paired:
+                say("Choose Allow on this display")
+                await remote.pair_start()
+            return "Connected"
+
+        self.run_job("Connecting", tvs, work)
+
+    def copy_home_page(self, tvs: list[TV], steps: list[dict]) -> None:
+        async def work(tv: TV, say) -> str:
+            self._display(tv)
+            remote = tv.drivers["samsung"]
+            before = await tv.drivers["mdc"].source()
+            say("Opening the web browser")
+            await self.do_browser_start(tv, {})
+            await asyncio.sleep(STEP_SETTLE)
+            for n, s in enumerate(steps, 1):
+                say(f"Step {n} of {len(steps)}")
+                await asyncio.sleep(s["gap"] * STEP_PACE)
+                await (remote.send_text(self.home_url(tv)) if "address" in s else remote.key(s["key"]))
+            say("Checking")
+            await asyncio.sleep(2 * STEP_PACE)
+            if await self._home_works(tv):
+                return "Ready"
+            tv.old_source = None
+            await tv.drivers["mdc"].set_input(f"mdc{before}")
+            raise DriverError("The steps ran, but the ScreenInfo page did not open. This display may be a different model, or its "
+                              "menus may have started somewhere else.")
+
+        self.run_job("Copying the home page", tvs, work)
 
     # ---------- signage ----------
     def resolve_mode(self, tv: TV) -> str:

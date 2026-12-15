@@ -148,7 +148,7 @@ function statusLine(t) {
 function drawTvs() {
   const head = h("header", {}, h("h1", {}, "TVs"), S.tvs.length > 1 && btn(sel.size === S.tvs.length ? "Clear selection" : "Select all", () => {
     if (sel.size === S.tvs.length) sel.clear(); else S.tvs.forEach(t => sel.add(t.id)); render();
-  }, "quiet"), btn("Find TVs", () => findTvs(), S.tvs.length ? "" : "main"));
+  }, "quiet"), displays().length ? btn("Set up Samsung displays", () => displaySetup()) : null, btn("Find TVs", () => findTvs(), S.tvs.length ? "" : "main"));
   if (!S.tvs.length) return [head, h("div", {class: "empty"}, h("h2", {}, "No TVs yet"),
     h("p", {}, "Turn on a TV that is on the same network as this PC, then search. ScreenInfo finds Samsung, LG, Sony, Android and Google TV, Chromecast, Roku, Fire TV and any TV with DLNA."),
     h("div", {class: "row"}, btn("Find TVs", () => findTvs(true), "main"), btn("Add one by hand", addBlank)))];
@@ -338,7 +338,7 @@ function tabSignage(t) {
       : [h("p", {}, "Make a playlist first. It can mix pictures, videos, messages and web pages."), h("div", {}, btn("New playlist", () => { go("playlists"); newPlaylist(); }, "main"))],
     s && h("label", {class: "check"}, h("input", {type: "checkbox", checked: s.keep, onchange: attempt(e => api("PATCH", `/api/tvs/${t.id}`, {keep: e.target.checked}))}), "Reopen it if the TV restarts or someone closes it"),
     s && t.signage.note ? h("p", {class: "err"}, t.signage.note) : null,
-    h("div", {class: "stack", style: "border-top:1px solid var(--line);padding-top:14px"}, h("h3", {}, "This TV's page"), hasDisplay(t) && !t.page_alive ? displaySteps(t) : h("p", {class: "small"}, t.page_alive ? "Open on the TV now." : "If the page does not open by itself, type this address into the TV's web browser:"),
+    h("div", {class: "stack", style: "border-top:1px solid var(--line);padding-top:14px"}, h("h3", {}, "This TV's page"), hasDisplay(t) && !t.page_alive ? [h("div", {}, btn("Set it up from here", () => displaySetup(t.id))), h("p", {class: "small soft"}, "Or on the display itself:"), displaySteps(t)] : h("p", {class: "small"}, t.page_alive ? "Open on the TV now." : "If the page does not open by itself, type this address into the TV's web browser:"),
       hasDisplay(t) && !t.page_alive ? null : h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.page_url.replace("http://", ""))));
 }
 function tabDetails(t) {
@@ -352,12 +352,73 @@ function tabDetails(t) {
 }
 
 /* ---------- Samsung commercial displays ---------- */
+const displays = () => S.tvs.filter(hasDisplay);
+const linked = (t, k) => t.connections.some(c => c.kind === k && c.paired);
+const ready = t => linked(t, "mdc") && linked(t, "samsung");
+/* Three steps: connect all, show ScreenInfo the way on one display, repeat on the rest. */
+function displaySetup(first) {
+  const body = h("div", {class: "stack", style: "gap:26px"}), pin = h("input", {inputmode: "numeric", maxlength: 8, placeholder: "Only if asked", style: "max-width:170px"});
+  const chosen = new Set(), teacher = h("select", {}), rec = {on: false, steps: [], last: 0, busy: false};
+  const trail = h("p", {class: "small", style: "min-height:20px"}), pad = h("div", {class: "teach"});
+  const rows = h("div", {}), copyRows = h("div", {}), copyHead = h("div", {});
+  const row = (t, extra) => { const j = S.job.rows[t.id]; return h("div", {class: "it"}, extra, h("div", {class: "grow"}, h("h3", {class: "cut"}, t.name), h("div", {class: "small " + (j?.state === "failed" ? "err" : "soft")}, j ? j.text : `${t.model || "Samsung display"} at ${t.ip}`))); };
+  const mark = (good, text) => h("div", {class: "stat " + (good ? "on" : "")}, h("i"), text);
+  const draw = () => {
+    const ds = displays(), ok = ds.filter(ready);
+    rows.replaceChildren(h("div", {class: "list"}, ds.map(t => h("div", {class: "it"}, row(t).firstChild, mark(linked(t, "mdc"), "Control"), mark(linked(t, "samsung"), "Remote")))));
+    const pick = teacher.value || first;
+    teacher.replaceChildren(...ok.map(t => h("option", {value: t.id, selected: t.id === pick}, t.name)));
+    teacher.disabled = rec.on;
+    copyHead.replaceChildren(S.taught ? h("p", {}, `Recorded ${plural(S.taught.steps.length, "step")}${S.taught.model ? ` on a ${S.taught.model}` : ""}. Use them on displays of the same model.`) : h("p", {class: "soft"}, "Finish step 2 first."));
+    copyRows.replaceChildren(S.taught ? h("div", {class: "list"}, ok.map(t => row(t, h("input", {type: "checkbox", checked: chosen.has(t.id), "aria-label": `Set up ${t.name}`, onchange: e => e.target.checked ? chosen.add(t.id) : chosen.delete(t.id)})))) : "");
+    copyBtn.disabled = !S.taught || S.job.running || rec.on; conBtn.disabled = S.job.running || rec.on || ds.every(ready);
+    conBtn.textContent = S.job.running && S.job.title === "Connecting" ? "Connecting" : "Connect all";
+  };
+  const post = attempt((what, d) => api("POST", `/api/displays/${what}`, d));
+  const conBtn = btn("Connect all", () => post("connect", {tvs: displays().filter(t => !ready(t)).map(t => t.id), pin: pin.value}), "main");
+  const copyBtn = btn("Set up selected displays", () => chosen.size ? post("copy", {tvs: [...chosen]}) : toast("Choose at least one display.", true), "main");
+  const showTrail = () => { trail.textContent = rec.steps.length ? rec.steps.map(s => s.address ? "address" : s.key).join(", ") : "Nothing recorded yet."; };
+  const press = async s => {
+    if (rec.busy) return; rec.busy = true;
+    const now = Date.now(), step = {...s, gap: (now - rec.last) / 1000};
+    if (await act([teacher.value], s.address ? "type_home" : "key", s, null)) { rec.steps.push(step); rec.last = now; showTrail(); }
+    rec.busy = false;
+  };
+  const k = (key, label, inner) => h("button", {type: "button", class: "btn", "aria-label": label, onclick: () => press({key})}, inner || label);
+  const begin = async () => {
+    if (!teacher.value) return toast("Connect a display first.", true);
+    startBtn.disabled = true; startBtn.textContent = "Opening the browser";
+    const good = await act([teacher.value], "browser_start", {}, null);
+    startBtn.disabled = false; startBtn.textContent = "Start recording";
+    if (!good) return;
+    Object.assign(rec, {on: true, steps: [], last: Date.now()}); showTrail(); drawPad(); draw();
+  };
+  const finish = async e => {
+    if (!rec.steps.some(s => s.address)) return toast("Press Type the address while the address field is open.", true);
+    const b = e.currentTarget; b.disabled = true; b.textContent = "Checking, up to a minute";
+    const good = await act([teacher.value], "check_home", {}, null);
+    if (good && await post("taught", {tv: teacher.value, steps: rec.steps})) { rec.on = false; toast("Recorded. The home page works on this display."); displays().filter(t => ready(t) && t.id !== teacher.value).forEach(t => chosen.add(t.id)); drawPad(); setTimeout(draw, 500); }
+    else { b.disabled = false; b.textContent = "Finish and check"; }
+  };
+  const startBtn = btn("Start recording", begin, "main");
+  const drawPad = () => pad.replaceChildren(...(rec.on ? [
+    h("p", {}, "Watch the display and wait for its browser. Then move to Settings, Home Page, Custom, and open the address field. Press Type the address, and confirm."),
+    h("div", {class: "keys"}, k("back", "Back", icon("back")), k("up", "Up", icon("up")), k("home", "Home", icon("home")), k("left", "Left", icon("left")), k("ok", "OK"), k("right", "Right", icon("right")), h("span"), k("down", "Down", icon("down")), k("menu", "Menu", icon("menu"))),
+    h("div", {class: "row"}, btn("Type the address", () => press({address: true}), "main"), btn("Finish and check", finish), btn("Start over", begin, "quiet"), btn("Cancel", () => { rec.on = false; drawPad(); draw(); }, "quiet")), trail] : [h("div", {class: "row"}, teacher, startBtn)]));
+  body.append(
+    h("section", {class: "stack"}, h("h3", {}, "1. Connect the displays"), h("p", {class: "small soft"}, "Each display may ask you to choose Allow. The PIN is only needed where Secured Protocol is on, and is tried once per display."), rows, h("div", {class: "row", style: "align-items:end"}, h("label", {}, "Display PIN", pin), conBtn)),
+    h("section", {class: "stack"}, h("h3", {}, "2. Show ScreenInfo the way on one display"), h("p", {class: "small soft"}, "Stand where you can see this display. ScreenInfo types the address for you and remembers every press."), pad),
+    h("section", {class: "stack"}, h("h3", {}, "3. Repeat it on the others"), copyHead, copyRows, h("div", {}, copyBtn)));
+  listeners.add(draw); drawPad(); draw();
+  dialog("Set up Samsung displays", body, {wide: true, onclose: () => listeners.delete(draw)});
+}
 const displaySteps = t => h("ol", {style: "margin:0;padding-left:20px;display:grid;gap:7px"},
   h("li", {}, "On the display's remote, open Menu, Features, Web Browser. On older models it is under Source."),
   h("li", {}, "Move down to Settings and set Home Page to Custom."),
-  h("li", {}, "Enter this address: ", h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.page_url)),
+  h("li", {}, "Enter this address, the same on every display: ", h("b", {style: "overflow-wrap:anywhere;user-select:all"}, t.home_url)),
   h("li", {}, "Come back here and press Take over screen."));
-const displayHelp = t => dialog("Set up this display once", h("div", {class: "stack"}, h("p", {}, "ScreenInfo can switch the display to its web browser, but only the display can store which page opens there."), displaySteps(t),
+const displayHelp = t => dialog("Set up this display once", h("div", {class: "stack"}, h("p", {}, "ScreenInfo can switch the display to its web browser, but only the display can store which page opens there. ScreenInfo can enter it for you, on one display or many."),
+  h("div", {}, btn("Set it up from here", () => { document.querySelectorAll("dialog").forEach(d => d.close()); displaySetup(t.id); }, "main")), h("h3", {}, "Or on the display itself"), displaySteps(t),
   h("p", {class: "small soft"}, "The address contains this PC's IP, so give the PC a fixed address. If the page still does not load, run allow-firewall.bat and allow TCP 8770 in your antivirus firewall.")));
 
 /* ---------- casting ---------- */

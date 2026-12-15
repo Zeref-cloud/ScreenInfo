@@ -20,7 +20,7 @@ from PIL import Image
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-IPS = {"samsung": "127.0.1.1", "lg": "127.0.1.2", "roku": "127.0.1.3", "cast": "127.0.1.4", "dlna": "127.0.1.5", "android": "127.0.1.6", "qmc": "127.0.1.7"}
+IPS = {"samsung": "127.0.1.1", "lg": "127.0.1.2", "roku": "127.0.1.3", "cast": "127.0.1.4", "dlna": "127.0.1.5", "android": "127.0.1.6", "qmc": "127.0.1.7", "qmc2": "127.0.1.8"}
 
 
 class Tls(ssl.SSLContext):
@@ -92,6 +92,9 @@ class FakeSamsung(Fake):
         app.router.add_get("/api/v2/channels/samsung.remote.control", self.ws)
         return await serve(app, self.ip, 8001, 8002, tls=tls)
 
+    def remote(self, p: dict) -> None:
+        pass
+
     async def info(self, req):
         return web.json_response({"device": {"name": "[TV] Lobby Samsung", "modelName": self.model, "wifiMac": "a0:b1:c2:d3:e4:f5", "PowerState": self.power, "type": "Samsung SmartTV"}, "type": "Samsung SmartTV"})
 
@@ -117,6 +120,7 @@ class FakeSamsung(Fake):
             d = json.loads(m.data)
             p = d["params"]
             self.log.append((p.get("TypeOfRemote") or p.get("event"), p.get("DataOfCmd") or p.get("data")))
+            self.remote(p)
             if p.get("event") == "ed.apps.launch":
                 self.browse(p["data"]["metaTag"])
             if p.get("DataOfCmd") == "KEY_POWER":
@@ -135,6 +139,31 @@ class FakeQmc(FakeSamsung):
         self.tls = tls
         self.mdc_server = await asyncio.start_server(self.mdc, self.ip, 1515)
         return await super().start(tls)
+
+    FIELD = ["KEY_DOWN", "KEY_RIGHT", "KEY_ENTER"]  # browser > settings > address field
+
+    def remote(self, p):
+        import base64
+        if p.get("TypeOfRemote") == "SendInputString":
+            self.typed = base64.b64decode(p["Cmd"]).decode() if self.presses == self.FIELD else None
+        elif p.get("TypeOfRemote") == "SendRemoteKey":
+            self.presses.append(p["DataOfCmd"])
+            if p["DataOfCmd"] == "KEY_ENTER" and self.typed:
+                self.home, self.typed = self.typed, None
+
+    def __init__(self, ip=IPS["qmc"]):
+        super().__init__()
+        self.ip, self.presses, self.typed = ip, [], None
+
+    async def _page(self, url):
+        """Calls from the display's own address, which is how /tv tells displays apart."""
+        async with aiohttp.ClientSession(connector=aiohttp.TCPConnector(local_addr=(self.ip, 0))) as s:
+            async with s.get(url) as r:
+                at = str(r.url)
+            while "/s/" in at:
+                async with s.get(at + "/state") as r:
+                    await r.read()
+                await asyncio.sleep(1)
 
     async def mdc(self, r, w):
         try:
@@ -163,7 +192,7 @@ class FakeQmc(FakeSamsung):
                 elif cmd == 0x13 and data:
                     self.muted = data[0]
                 elif cmd == 0x14 and data:
-                    self.source = data[0]
+                    self.source, self.presses, self.typed = data[0], [], None
                     if self.page:
                         self.page.cancel()
                         self.page = None
@@ -572,7 +601,7 @@ class FakeAndroid(Fake):
 
 async def start_all() -> dict[str, Fake]:
     tls = self_signed()
-    tvs = {"samsung": FakeSamsung(), "lg": FakeLg(), "roku": FakeRoku(), "cast": FakeCast(), "dlna": FakeDlna(), "android": FakeAndroid(), "qmc": FakeQmc()}
+    tvs = {"samsung": FakeSamsung(), "lg": FakeLg(), "roku": FakeRoku(), "cast": FakeCast(), "dlna": FakeDlna(), "android": FakeAndroid(), "qmc": FakeQmc(), "qmc2": FakeQmc(IPS["qmc2"])}
     tvs["android"].cert_dir = tls.cert_dir
     for f in tvs.values():
         f.runner = await f.start(tls)

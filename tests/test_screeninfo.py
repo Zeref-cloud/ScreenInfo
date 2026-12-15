@@ -79,7 +79,7 @@ def run(test):
             e.mgr = e.app["mgr"]
             try:
                 await e.call("POST", "/api/setup", {"password": "correct horse"})
-                await e.call("POST", "/api/scan", {"range": "127.0.1.1-7"})
+                await e.call("POST", "/api/scan", {"range": "127.0.1.1-8"})
 
                 async def scanned():
                     s = (await e.call("GET", "/api/state"))["scan"]
@@ -98,6 +98,7 @@ def run(test):
                         f.page.cancel()
                     await f.runner.cleanup()
                 e.fake["qmc"].mdc_server.close()
+                e.fake["qmc2"].mdc_server.close()
                 e.fake["dlna"].udp.close()
                 e.fake["cast"].server.close()
                 for s in e.fake["android"].servers:
@@ -199,6 +200,49 @@ async def test_commercial_display(e):
     # off: taking over turns it on first
     s.on = 0
     assert (await e.do("qmc", "takeover"))["ok"] and s.on == 1
+
+
+@run
+async def test_set_up_many_displays(e):
+    from screeninfo import manager
+    manager.STEP_SETTLE, manager.STEP_PACE = 0.2, 0.2
+    a, b = e.fake["qmc"], e.fake["qmc2"]
+    b.pin = "4321"
+    ids = [e.ids["qmc"], e.ids["qmc2"]]
+
+    async def finished():
+        j = (await e.call("GET", "/api/state"))["job"]
+        return j if not j["running"] else None
+    await e.call("POST", "/api/displays/connect", {"tvs": ids})
+    rows = (await e.until(finished, 30))["rows"]
+    assert rows[ids[0]]["state"] == "done" and "PIN" in rows[ids[1]]["text"] and b.tries == 0
+    await e.call("POST", "/api/displays/connect", {"tvs": ids[1:], "pin": "4321"})
+    assert (await e.until(finished, 30))["rows"][ids[1]]["state"] == "done"
+    # show it once
+    await e.call("POST", "/api/displays/copy", {"tvs": ids}, 400)
+    assert (await e.do("qmc", "browser_start"))["ok"]
+    for k in ("down", "right", "ok"):
+        assert (await e.do("qmc", "key", key=k))["ok"]
+    assert (await e.do("qmc", "type_home"))["ok"]
+    assert (await e.do("qmc", "key", key="ok"))["ok"]
+    await asyncio.sleep(0.2)
+    assert a.home.endswith(f":{PORT}/tv")
+    assert (await e.do("qmc", "check_home"))["ok"]
+    await e.call("POST", "/api/displays/taught", {"tv": ids[0], "steps": [{"key": "down"}]}, 409)
+    steps = [{"key": "down", "gap": 1}, {"key": "right", "gap": 1}, {"key": "ok", "gap": 1}, {"address": True, "gap": 2}, {"key": "ok", "gap": 1}]
+    await e.call("POST", "/api/displays/taught", {"tv": ids[0], "steps": steps})
+    # repeat it
+    await e.call("POST", "/api/displays/copy", {"tvs": ids[1:]})
+    rows = (await e.until(finished, 60))["rows"]
+    assert rows[ids[1]] == {"state": "done", "text": "Ready"}, rows
+    assert b.home == a.home and (await e.tv("qmc2"))["page_alive"]
+    # a display whose menu is laid out differently is reported, and gets its source back
+    b.home, b.source, b.FIELD = None, 0x23, ["KEY_UP"]
+    await e.call("POST", "/api/displays/copy", {"tvs": ids[1:]})
+    rows = (await e.until(finished, 60))["rows"]
+    assert rows[ids[1]]["state"] == "failed" and b.source == 0x23
+    async with aiohttp.ClientSession() as s, s.get(f"http://127.0.0.1:{PORT}/tv") as r:
+        assert "not in ScreenInfo yet" in await r.text()
 
 
 async def lg_checks(e):

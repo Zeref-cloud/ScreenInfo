@@ -34,8 +34,14 @@ offer it, so ScreenInfo shows the app in use and whatever it sent. Protected vid
 These are not home TVs: they ignore the usual "open the browser" command and have their own control port, TCP 1515.
 
 1. Open the display in ScreenInfo, go to **Details**, and connect **Samsung display control**. If Secured Protocol is on, enter the display's PIN.
-2. On the display's remote: Menu > Features > Web Browser > Settings > Home Page: *Custom*, and enter the address from the **Signage** tab. This is needed once.
+2. Store the ScreenInfo page as the display's browser home page, once. For one display or many, use **Set up Samsung displays** at the
+   top of the TVs page: you steer one display from the dashboard, ScreenInfo types the address, then repeats the same presses on the others.
+   By hand it is Menu > Features > Web Browser > Settings > Home Page: *Custom*.
 3. Press **Take over screen**. From then on, casting and signage take over by themselves.
+
+The address is the same for every display, `http://<this PC>:8770/tv`, because ScreenInfo recognises each one by its IP address. Give the
+displays fixed addresses (a DHCP reservation is enough). Displays behind NAT need their own address from the **Signage** tab instead.
+Because the address is shared, Samsung's own Settings > Clone Product (USB) may also carry it between displays of the same model and firmware.
 
 **Give the screen back** returns to the source that was showing before. ScreenInfo does not touch URL Launcher, Custom App or MagicInfo,
 so a signage player already set up there stays as it is. Keep the PC on a fixed IP address, because the display stores it.

@@ -75,7 +75,7 @@ def is_this_pc(req: web.Request) -> bool:
     return urlsplit("//" + req.host).hostname in ("localhost", "127.0.0.1", "::1")
 
 
-PUBLIC = ("/login", "/static/", "/m/", "/s/", "/api/login", "/api/setup", "/favicon.ico")
+PUBLIC = ("/login", "/static/", "/m/", "/s/", "/tv", "/api/login", "/api/setup", "/favicon.ico")
 
 
 @web.middleware
@@ -184,7 +184,7 @@ def state(app) -> dict:
         "media": sorted(store["media"].values(), key=lambda m: -m["added"]),
         "playlists": list(store["playlists"].values()),
         "schedules": sorted(store["schedules"].values(), key=lambda s: s["time"]),
-        "scan": mgr.scan,
+        "scan": mgr.scan, "job": mgr.job, "taught": store["settings"].get("browser_steps"),
         "addresses": [f"http://{ip}:{app['port']}" for ip, _ in local_ipv4()],
     }
 
@@ -315,6 +315,32 @@ async def do(req):
 
     res = await asyncio.gather(*(one(t) for t in tvs))
     return ok(req.app, results=res)
+
+
+@routes.post("/api/displays/{what:connect|copy}")
+async def displays(req):
+    """Set up several Samsung commercial displays in one go."""
+    d, mgr, store = await req.json(), req.app["mgr"], req.app["store"]
+    tvs = [mgr.get(t) for t in d["tvs"]]
+    if not tvs:
+        raise ValueError("Choose at least one display.")
+    if req.match_info["what"] == "connect":
+        mgr.connect_displays(tvs, str(d.get("pin") or "").strip())
+    else:
+        taught = store["settings"].get("browser_steps")
+        if not taught:
+            raise ValueError("Set up one display first.")
+        mgr.copy_home_page(tvs, taught["steps"])
+    return ok(req.app)
+
+
+@routes.post("/api/displays/taught")
+async def taught(req):
+    d, mgr, store = await req.json(), req.app["mgr"], req.app["store"]
+    tv = mgr.get(d["tv"])
+    store["settings"]["browser_steps"] = {"model": tv.rec.get("model") or "", "steps": mgr.clean_steps(d.get("steps"))}
+    store.save()
+    return ok(req.app)
 
 
 # ---------- media ----------
@@ -468,6 +494,18 @@ async def player(req):
     if not req.app["mgr"].by_code(req.match_info["code"].lower()):
         return web.Response(status=404, text="This screen code is not in use. Check the address in ScreenInfo.")
     return web.FileResponse(WEB / "player.html", headers={"Cache-Control": "no-store", "Content-Type": "text/html; charset=utf-8"})
+
+
+@routes.get("/tv")
+async def shared_page(req):
+    """One address for every display. Each is recognised by the IP address it calls from."""
+    tv = req.app["mgr"].by_ip(req.remote or "")
+    if tv:
+        raise web.HTTPFound(f"/s/{tv.rec['code']}", headers={"Cache-Control": "no-store"})
+    return web.Response(content_type="text/html", headers={"Cache-Control": "no-store"}, text=(
+        '<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="15"><title>ScreenInfo</title>'
+        '<body style="margin:0;height:100vh;display:table;width:100%;background:#000;color:#fff;font:4vh Arial,sans-serif;text-align:center">'
+        f'<div style="display:table-cell;vertical-align:middle">This screen is not in ScreenInfo yet.<br>Add the TV at {req.remote}.</div>'))
 
 
 @routes.get("/s/{code}/state")
