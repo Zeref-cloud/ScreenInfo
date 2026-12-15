@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ScreenInfo</title><link rel="icon" href="/static/icon.svg"><link rel="stylesheet" href="/static/app.css">
+</head>
+<body class="gate" data-mode="{{mode}}">
+<form class="set">
+  <div class="glass"><h1>ScreenInfo</h1><p id="say"></p>
+    <label id="pwl">Password<input id="pw" type="password" required minlength="8" autofocus></label>
+    <button class="btn main" id="go"></button><p class="err" id="err" role="alert"></p>
+  </div>
+</form>
+<script>
+const mode = document.body.dataset.mode, $ = id => document.getElementById(id);
+const text = {
+  login: ["Sign in to control your TVs.", "Sign in"],
+  setup: ["Create a password. Anyone on your network who has it can control the TVs you add.", "Create password"],
+  wait: ["Almost ready. Create the password first, on the PC that runs ScreenInfo.", ""],
+}[mode];
+$("say").textContent = text[0]; $("go").textContent = text[1];
+$("pw").autocomplete = mode === "setup" ? "new-password" : "current-password";
+if (mode === "wait") $("pwl").hidden = $("go").hidden = true;
+document.forms[0].onsubmit = async e => {
+  e.preventDefault(); $("go").disabled = true; $("err").textContent = "";
+  try {
+    const r = await fetch("/api/" + mode, {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify({password: $("pw").value})});
+    if (r.ok) return location.replace("/");
+    $("err").textContent = (await r.json()).error;
+  } catch { $("err").textContent = "ScreenInfo is not answering. Check that its window is still open on the PC."; }
+  $("go").disabled = false;
+};
+</script>
+</body>
+</html>
